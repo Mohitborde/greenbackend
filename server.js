@@ -1,0 +1,419 @@
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
+
+const http = require('http');
+const express = require('express');
+const cors = require('cors');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcrypt');
+const multer = require('multer');
+const fs = require('fs');
+const mongoose = require('mongoose');
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+
+const MONGODB_URI = process.env.MONGODB_URI;
+if (!MONGODB_URI) {
+    console.error('Missing MONGODB_URI. Create backend/.env from .env.example and set your Atlas connection string.');
+    process.exit(1);
+}
+
+const JWT_SECRET =
+    process.env.JWT_SECRET || 'dev_only_change_JWT_SECRET_in_env_for_production';
+
+const ADMIN_SEED_PASSWORD = process.env.ADMIN_SEED_PASSWORD || 'adminpassword123';
+
+function resolveUploadRoot() {
+    const raw = (process.env.UPLOAD_ROOT || 'uploads').trim();
+    return path.isAbsolute(raw) ? raw : path.join(__dirname, raw);
+}
+
+const uploadDir = resolveUploadRoot();
+if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true });
+}
+
+const maxImageUploadBytes =
+    (Number(process.env.MAX_UPLOAD_MB_IMAGE) || Number(process.env.MAX_UPLOAD_MB) || 25) * 1024 * 1024;
+// Use this limit when you add a dedicated video upload route (multer `limits.fileSize`).
+const maxVideoUploadBytes =
+    (Number(process.env.MAX_UPLOAD_MB_VIDEO) || 300) * 1024 * 1024;
+
+const storage = multer.diskStorage({
+    destination: function (req, file, cb) {
+        cb(null, uploadDir);
+    },
+    filename: function (req, file, cb) {
+        cb(null, Date.now() + '-' + file.originalname);
+    }
+});
+const upload = multer({ storage, limits: { fileSize: maxImageUploadBytes } });
+
+const serviceStorage = multer.diskStorage({
+    destination: (req, file, cb) => cb(null, uploadDir),
+    filename: (req, file, cb) => cb(null, 'service-' + Date.now() + '-' + file.originalname)
+});
+const serviceUpload = multer({ storage: serviceStorage, limits: { fileSize: maxImageUploadBytes } });
+
+const frontendRoot = path.join(__dirname, '..', 'frontend');
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static(frontendRoot));
+app.get('/', (req, res) => {
+    res.sendFile(path.join(frontendRoot, 'index.html'));
+});
+app.use('/uploads', express.static(uploadDir));
+
+// MongoDB models
+const baseSchemaOptions = { timestamps: true, versionKey: false };
+
+const userSchema = new mongoose.Schema(
+    {
+        phone: { type: String, unique: true, required: true },
+        password: { type: String, default: null },
+        role: { type: String, default: 'user' }
+    },
+    baseSchemaOptions
+);
+
+const enquirySchema = new mongoose.Schema(
+    {
+        name: String,
+        phone: String,
+        address: String,
+        service_title: String,
+        extra_details: String
+    },
+    baseSchemaOptions
+);
+
+const applicationSchema = new mongoose.Schema(
+    {
+        name: String,
+        phone: String,
+        scheme_type: String,
+        state: String,
+        aadhaar_path: String,
+        electricity_bill_path: String,
+        status: { type: String, default: 'pending' }
+    },
+    baseSchemaOptions
+);
+
+const serviceSchema = new mongoose.Schema(
+    {
+        title_en: String,
+        title_mr: String,
+        description_en: String,
+        description_mr: String,
+        icon: String,
+        image_path: String
+    },
+    baseSchemaOptions
+);
+
+const User = mongoose.model('User', userSchema);
+const Enquiry = mongoose.model('Enquiry', enquirySchema);
+const Application = mongoose.model('Application', applicationSchema);
+const Service = mongoose.model('Service', serviceSchema);
+
+function normalizeFilePath(filePath) {
+    return filePath ? filePath.replace(/\\/g, '/') : filePath;
+}
+
+function toClientDoc(doc) {
+    return {
+        ...doc.toObject(),
+        id: String(doc._id),
+        created_at: doc.createdAt
+    };
+}
+
+async function seedDefaults() {
+    const serviceCount = await Service.countDocuments();
+    if (serviceCount === 0) {
+        await Service.insertMany([
+            {
+                title_en: 'Solar Panel Installation',
+                title_mr: 'सौर पॅनेल स्थापना',
+                description_en: 'Professional installation for residential and commercial roofs.',
+                description_mr: 'निवासी आणि व्यावसायिक छतासाठी व्यावसायिक स्थापना.',
+                icon: '☀️'
+            },
+            {
+                title_en: 'Govt Solar Scheme Approval',
+                title_mr: 'सरकारी सौर योजना मंजुरी',
+                description_en: 'Hassle-free approval for Maharashtra state solar subsidies.',
+                description_mr: 'महाराष्ट्र राज्य सौर सबसिडीसाठी त्रासमुक्त मंजुरी.',
+                icon: '📜'
+            },
+            {
+                title_en: 'Site Survey / Visit',
+                title_mr: 'साइट सर्वेक्षण / भेट',
+                description_en: 'Expert site analysis to determine peak solar potential.',
+                description_mr: 'कमाल सौर क्षमता निश्चित करण्यासाठी तज्ञ साइट विश्लेषण.',
+                icon: '📍'
+            },
+            {
+                title_en: 'Documentation Support',
+                title_mr: 'कागदपत्रे समर्थन',
+                description_en: 'Complete assistance with all necessary legal and technical docs.',
+                description_mr: 'सर्व आवश्यक कायदेशीर आणि तांत्रिक दस्तऐवजांसह संपूर्ण सहाय्य.',
+                icon: '📁'
+            },
+            {
+                title_en: 'Maintenance & Repair',
+                title_mr: 'देखभाल आणि दुरुस्ती',
+                description_en: 'Regular cleaning and technical onsite support.',
+                description_mr: 'नियमित स्वच्छता आणि तांत्रिक ऑनसाइट समर्थन.',
+                icon: '🔧'
+            },
+            {
+                title_en: 'Subsidy Assistance',
+                title_mr: 'सबसिडी साहाय्य',
+                description_en: 'End-to-end support to get your government subsidy credited.',
+                description_mr: 'तुमची सरकारी सबसिडी जमा करण्यासाठी एंड-टू-एंड सपोर्ट.',
+                icon: '💰'
+            }
+        ]);
+        console.log('Seeded initial 6 services.');
+    }
+
+    const admin = await User.findOne({ role: 'admin' });
+    if (!admin) {
+        const hash = await bcrypt.hash(ADMIN_SEED_PASSWORD, 10);
+        await User.create({ phone: 'admin', password: hash, role: 'admin' });
+        console.log('Created default admin user (phone: admin). Set ADMIN_SEED_PASSWORD in .env to change the initial password.');
+    }
+}
+
+// Middleware to verify JWT
+const authenticateJWT = (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    if (authHeader) {
+        const token = authHeader.split(' ')[1];
+        jwt.verify(token, JWT_SECRET, (err, user) => {
+            if (err) return res.sendStatus(403);
+            req.user = user;
+            next();
+        });
+    } else {
+        res.sendStatus(401);
+    }
+};
+
+// Middleware to verify Admin
+const authenticateAdmin = (req, res, next) => {
+    authenticateJWT(req, res, () => {
+        if (req.user && req.user.role === 'admin') {
+            next();
+        } else {
+            res.sendStatus(403);
+        }
+    });
+};
+
+// Public services endpoint
+app.get('/services', async (req, res) => {
+    try {
+        const services = await Service.find().sort({ createdAt: -1 });
+        res.json(services.map(toClientDoc));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Enquiry endpoint
+app.post('/enquiry', async (req, res) => {
+    try {
+        const { name, phone, address, service_title, extra_details } = req.body;
+        if (!name || !phone) {
+            return res.status(400).json({ error: 'Name and Phone are required' });
+        }
+        const enquiry = await Enquiry.create({ name, phone, address, service_title, extra_details });
+        res.status(201).json({ message: 'Enquiry submitted successfully', id: String(enquiry._id) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Login endpoint (OTP simulation)
+app.post('/login', async (req, res) => {
+    try {
+        const { phone, otp } = req.body;
+        if (!phone || !otp) return res.status(400).json({ error: 'Phone and OTP required' });
+        console.log(`Verifying OTP ${otp} for phone ${phone}... Success!`);
+
+        let user = await User.findOne({ phone, role: 'user' });
+        if (!user) {
+            user = await User.create({ phone, role: 'user' });
+            const token = jwt.sign({ id: String(user._id), phone: user.phone, role: user.role }, JWT_SECRET);
+            return res.json({ token, message: 'Account created and logged in' });
+        }
+
+        const token = jwt.sign({ id: String(user._id), phone: user.phone, role: user.role }, JWT_SECRET);
+        res.json({ token, message: 'Login successful' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Scheme apply endpoint
+const applicationUpload = upload.fields([
+    { name: 'aadhaar', maxCount: 1 },
+    { name: 'electricityBill', maxCount: 1 }
+]);
+app.post('/scheme-apply', authenticateJWT, applicationUpload, async (req, res) => {
+    try {
+        const { name, phone, scheme_type, state } = req.body;
+        const aadhaar_path =
+            req.files && req.files.aadhaar ? normalizeFilePath(req.files.aadhaar[0].path) : null;
+        const electricity_bill_path =
+            req.files && req.files.electricityBill ? normalizeFilePath(req.files.electricityBill[0].path) : null;
+
+        if (!name || !phone || !scheme_type || !state || !aadhaar_path || !electricity_bill_path) {
+            return res.status(400).json({ error: 'All fields and documents are required' });
+        }
+
+        const appDoc = await Application.create({
+            name,
+            phone,
+            scheme_type,
+            state,
+            aadhaar_path,
+            electricity_bill_path
+        });
+        res.status(201).json({ message: 'Application submitted successfully', id: String(appDoc._id) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Admin CRUD for services
+app.post('/admin/services', authenticateAdmin, serviceUpload.single('image'), async (req, res) => {
+    try {
+        const { title_en, title_mr, description_en, description_mr, icon } = req.body;
+        const image_path = req.file ? normalizeFilePath(req.file.path) : null;
+        const service = await Service.create({
+            title_en,
+            title_mr,
+            description_en,
+            description_mr,
+            icon,
+            image_path
+        });
+        res.status(201).json({ message: 'Service added', id: String(service._id) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.put('/admin/services/:id', authenticateAdmin, serviceUpload.single('image'), async (req, res) => {
+    try {
+        const { title_en, title_mr, description_en, description_mr, icon } = req.body;
+        const update = { title_en, title_mr, description_en, description_mr, icon };
+        if (req.file) {
+            update.image_path = normalizeFilePath(req.file.path);
+        }
+
+        const updated = await Service.findByIdAndUpdate(req.params.id, update, { new: true });
+        if (!updated) return res.status(404).json({ error: 'Service not found' });
+        res.json({ message: 'Service updated' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.delete('/admin/services/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const deleted = await Service.findByIdAndDelete(req.params.id);
+        if (!deleted) return res.status(404).json({ error: 'Service not found' });
+        res.json({ message: 'Service deleted' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Admin login
+app.post('/admin-login', async (req, res) => {
+    try {
+        const { username, password } = req.body;
+        const admin = await User.findOne({ phone: username, role: 'admin' });
+        if (!admin) return res.status(401).json({ error: 'Invalid credentials' });
+
+        const validPassword = await bcrypt.compare(password, admin.password || '');
+        if (!validPassword) return res.status(401).json({ error: 'Invalid credentials' });
+
+        const token = jwt.sign(
+            { id: String(admin._id), phone: admin.phone, role: admin.role },
+            JWT_SECRET
+        );
+        res.json({ token, message: 'Admin login successful' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Admin dashboard data
+app.get('/admin/data', authenticateAdmin, async (req, res) => {
+    try {
+        const [enquiries, applications, services, users] = await Promise.all([
+            Enquiry.find().sort({ createdAt: -1 }),
+            Application.find().sort({ createdAt: -1 }),
+            Service.find().sort({ createdAt: -1 }),
+            User.find({}, { phone: 1, role: 1 }).sort({ createdAt: -1 })
+        ]);
+
+        res.json({
+            enquiries: enquiries.map(toClientDoc),
+            applications: applications.map(toClientDoc),
+            services: services.map(toClientDoc),
+            users: users.map(toClientDoc)
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+const MAX_PORT_TRIES = 30;
+
+function listenWithFallback(port, endPort) {
+    if (port > endPort) {
+        console.error('No free port found in range. Set PORT in the environment to an open port.');
+        process.exit(1);
+    }
+
+    const srv = http.createServer(app);
+    srv.listen(port, () => {
+        console.log(`Server running on http://localhost:${port}`);
+        console.log(`Serving frontend from: ${frontendRoot}`);
+        console.log('Open that URL in your browser (not the HTML file).');
+        console.log('(Leave this terminal open — press Ctrl+C to stop.)');
+    });
+
+    srv.on('error', (err) => {
+        if (err.code === 'EADDRINUSE') {
+            console.warn(`Port ${port} is in use, trying ${port + 1}...`);
+            listenWithFallback(port + 1, endPort);
+        } else {
+            console.error('Server error:', err.message);
+            process.exit(1);
+        }
+    });
+}
+
+async function start() {
+    try {
+        await mongoose.connect(MONGODB_URI);
+        console.log('Connected to MongoDB Atlas.');
+        await seedDefaults();
+        listenWithFallback(PORT, PORT + MAX_PORT_TRIES);
+    } catch (err) {
+        console.error('MongoDB connection failed:', err.message);
+        process.exit(1);
+    }
+}
+
+start();
