@@ -1,5 +1,11 @@
 const path = require('path');
+const dns = require('dns');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
+
+// Windows: link-local / IPv6 DNS often makes Node fail Atlas SRV lookups (querySrv ECONNREFUSED).
+if (process.platform === 'win32' && String(process.env.MONGODB_URI || '').startsWith('mongodb+srv://')) {
+    dns.setServers(['8.8.8.8', '8.8.4.4', '1.1.1.1']);
+}
 
 const http = require('http');
 const express = require('express');
@@ -13,9 +19,11 @@ const mongoose = require('mongoose');
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
+const useMemoryMongo = process.env.USE_MEMORY_MONGO === '1';
 const MONGODB_URI = process.env.MONGODB_URI;
-if (!MONGODB_URI) {
+if (!useMemoryMongo && !MONGODB_URI) {
     console.error('Missing MONGODB_URI. Create backend/.env from .env.example and set your Atlas connection string.');
+    console.error('Or run locally without Atlas: npm run start:local');
     process.exit(1);
 }
 
@@ -114,10 +122,77 @@ const serviceSchema = new mongoose.Schema(
     baseSchemaOptions
 );
 
+const leadSchema = new mongoose.Schema(
+    {
+        name: { type: String, required: true },
+        phone: String,
+        email: String,
+        status: { type: String, default: 'New' }, // New, Contacted, Site Survey Scheduled, Proposal Sent, Negotiation, Won, Lost
+        assignedTo: { type: String, default: 'Unassigned' },
+        notes: String
+    },
+    baseSchemaOptions
+);
+
+const projectSchema = new mongoose.Schema(
+    {
+        name: { type: String, required: true },
+        phone: String,
+        capacity: Number, // kW
+        status: { type: String, default: 'Planning' }, // Planning, Survey Completed, Design Approved, Installation In Progress, Testing, Commissioned, Closed
+        assignedEngineer: { type: String, default: 'Unassigned' },
+        assignedTechnician: { type: String, default: 'Unassigned' }
+    },
+    baseSchemaOptions
+);
+
+const inventorySchema = new mongoose.Schema(
+    {
+        name: { type: String, required: true },
+        category: String, // Solar Panels, Inverters, Batteries, Mounting Structures, Cables, Accessories
+        stock: { type: Number, default: 0 },
+        unitPrice: { type: Number, default: 0 },
+        supplier: String,
+        lowStockThreshold: { type: Number, default: 10 }
+    },
+    baseSchemaOptions
+);
+
+const ticketSchema = new mongoose.Schema(
+    {
+        name: { type: String, required: true },
+        phone: String,
+        title: String,
+        description: String,
+        priority: { type: String, default: 'Medium' }, // Low, Medium, High, Critical
+        status: { type: String, default: 'Open' }, // Open, Assigned, In Progress, Resolved, Closed
+        assignedTo: { type: String, default: 'Unassigned' },
+        attachment_path: String
+    },
+    baseSchemaOptions
+);
+
+const invoiceSchema = new mongoose.Schema(
+    {
+        name: { type: String, required: true },
+        amount: Number,
+        tax: Number,
+        total: Number,
+        status: { type: String, default: 'Unpaid' }, // Unpaid, Paid, Overdue
+        dueDate: String
+    },
+    baseSchemaOptions
+);
+
 const User = mongoose.model('User', userSchema);
 const Enquiry = mongoose.model('Enquiry', enquirySchema);
 const Application = mongoose.model('Application', applicationSchema);
 const Service = mongoose.model('Service', serviceSchema);
+const Lead = mongoose.model('Lead', leadSchema);
+const Project = mongoose.model('Project', projectSchema);
+const Inventory = mongoose.model('Inventory', inventorySchema);
+const Ticket = mongoose.model('Ticket', ticketSchema);
+const Invoice = mongoose.model('Invoice', invoiceSchema);
 
 function normalizeFilePath(filePath) {
     return filePath ? filePath.replace(/\\/g, '/') : filePath;
@@ -186,6 +261,53 @@ async function seedDefaults() {
         const hash = await bcrypt.hash(ADMIN_SEED_PASSWORD, 10);
         await User.create({ phone: 'admin', password: hash, role: 'admin' });
         console.log('Created default admin user (phone: admin). Set ADMIN_SEED_PASSWORD in .env to change the initial password.');
+    }
+
+    const leadCount = await Lead.countDocuments();
+    if (leadCount === 0) {
+        await Lead.insertMany([
+            { name: 'Amit Sharma', phone: '9876543210', email: 'amit@example.com', status: 'New', notes: 'Interested in 5kW residential setup.' },
+            { name: 'Pooja Patil', phone: '9123456789', email: 'pooja@example.com', status: 'Proposal Sent', notes: 'Sent quote for 3kW grid-tie system.' },
+            { name: 'Vijay Kadam', phone: '9345678901', email: 'vijay@example.com', status: 'Site Survey Scheduled', notes: 'Scheduled survey for next Tuesday.' }
+        ]);
+        console.log('Seeded initial leads.');
+    }
+
+    const projectCount = await Project.countDocuments();
+    if (projectCount === 0) {
+        await Project.insertMany([
+            { name: 'Ramesh Pawar', phone: '9456789012', capacity: 10, status: 'Design Approved', assignedEngineer: 'Rahul G.' },
+            { name: 'Sanjay Deshmukh', phone: '9567890123', capacity: 5, status: 'Installation In Progress', assignedEngineer: 'Rahul G.', assignedTechnician: 'Milind S.' }
+        ]);
+        console.log('Seeded initial projects.');
+    }
+
+    const invCount = await Inventory.countDocuments();
+    if (invCount === 0) {
+        await Inventory.insertMany([
+            { name: 'Waaree Mono PERC 450W Solar Panel', category: 'Solar Panels', stock: 120, unitPrice: 14500, supplier: 'Waaree Ltd', lowStockThreshold: 15 },
+            { name: 'Havells 5kVA Hybrid Inverter', category: 'Inverters', stock: 14, unitPrice: 42000, supplier: 'Havells India', lowStockThreshold: 5 },
+            { name: 'Lithium-ion 100Ah Battery pack', category: 'Batteries', stock: 8, unitPrice: 35000, supplier: 'Exide Industries', lowStockThreshold: 10 }
+        ]);
+        console.log('Seeded initial inventory.');
+    }
+
+    const ticketCount = await Ticket.countDocuments();
+    if (ticketCount === 0) {
+        await Ticket.insertMany([
+            { name: 'Anil Shinde', phone: '9678901234', title: 'Inverter error code E03', description: 'Inverter trips and shows error code E03 during peak sunlight hours.', priority: 'High', status: 'In Progress', assignedTo: 'Milind S.' },
+            { name: 'Deepa Mane', phone: '9789012345', title: 'Panel Cleaning Request', description: 'Routine cleaning service for rooftop panels.', priority: 'Low', status: 'Open' }
+        ]);
+        console.log('Seeded initial tickets.');
+    }
+
+    const invoiceCount = await Invoice.countDocuments();
+    if (invoiceCount === 0) {
+        await Invoice.insertMany([
+            { name: 'Ramesh Pawar', amount: 122880, tax: 22120, total: 145000, status: 'Paid', dueDate: '2026-06-15' },
+            { name: 'Sanjay Deshmukh', amount: 169491, tax: 30509, total: 200000, status: 'Unpaid', dueDate: '2026-06-30' }
+        ]);
+        console.log('Seeded initial invoices.');
     }
 }
 
@@ -291,6 +413,45 @@ app.post('/scheme-apply', authenticateJWT, applicationUpload, async (req, res) =
     }
 });
 
+// User ticket submission endpoint
+app.post('/tickets', upload.single('attachment'), async (req, res) => {
+    try {
+        const { name, phone, title, description, priority } = req.body;
+        const attachment_path = req.file ? normalizeFilePath(req.file.path) : null;
+
+        if (!name || !phone || !title || !description) {
+            return res.status(400).json({ error: 'Name, Phone, Title, and Description are required' });
+        }
+
+        const ticket = await Ticket.create({
+            name,
+            phone,
+            title,
+            description,
+            priority: priority || 'Medium',
+            attachment_path
+        });
+
+        res.status(201).json({ message: 'Support ticket submitted successfully', id: String(ticket._id) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Fetch user's own tickets by phone
+app.get('/tickets', async (req, res) => {
+    try {
+        const { phone } = req.query;
+        if (!phone) {
+            return res.status(400).json({ error: 'Phone query parameter is required' });
+        }
+        const tickets = await Ticket.find({ phone }).sort({ createdAt: -1 });
+        res.json(tickets.map(toClientDoc));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // Admin CRUD for services
 app.post('/admin/services', authenticateAdmin, serviceUpload.single('image'), async (req, res) => {
     try {
@@ -359,19 +520,169 @@ app.post('/admin-login', async (req, res) => {
 // Admin dashboard data
 app.get('/admin/data', authenticateAdmin, async (req, res) => {
     try {
-        const [enquiries, applications, services, users] = await Promise.all([
+        const [enquiries, applications, services, users, leads, projects, inventory, tickets, invoices] = await Promise.all([
             Enquiry.find().sort({ createdAt: -1 }),
             Application.find().sort({ createdAt: -1 }),
             Service.find().sort({ createdAt: -1 }),
-            User.find({}, { phone: 1, role: 1 }).sort({ createdAt: -1 })
+            User.find({}, { phone: 1, role: 1 }).sort({ createdAt: -1 }),
+            Lead.find().sort({ createdAt: -1 }),
+            Project.find().sort({ createdAt: -1 }),
+            Inventory.find().sort({ createdAt: -1 }),
+            Ticket.find().sort({ createdAt: -1 }),
+            Invoice.find().sort({ createdAt: -1 })
         ]);
 
         res.json({
             enquiries: enquiries.map(toClientDoc),
             applications: applications.map(toClientDoc),
             services: services.map(toClientDoc),
-            users: users.map(toClientDoc)
+            users: users.map(toClientDoc),
+            leads: leads.map(toClientDoc),
+            projects: projects.map(toClientDoc),
+            inventory: inventory.map(toClientDoc),
+            tickets: tickets.map(toClientDoc),
+            invoices: invoices.map(toClientDoc)
         });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Lead CRUD API
+app.post('/admin/leads', authenticateAdmin, async (req, res) => {
+    try {
+        const lead = await Lead.create(req.body);
+        res.status(201).json(toClientDoc(lead));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.put('/admin/leads/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const updated = await Lead.findByIdAndUpdate(req.params.id, req.body, { new: true });
+        if (!updated) return res.status(404).json({ error: 'Lead not found' });
+        res.json(toClientDoc(updated));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.delete('/admin/leads/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const deleted = await Lead.findByIdAndDelete(req.params.id);
+        if (!deleted) return res.status(404).json({ error: 'Lead not found' });
+        res.json({ message: 'Lead deleted' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Project CRUD API
+app.post('/admin/projects', authenticateAdmin, async (req, res) => {
+    try {
+        const project = await Project.create(req.body);
+        res.status(201).json(toClientDoc(project));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.put('/admin/projects/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const updated = await Project.findByIdAndUpdate(req.params.id, req.body, { new: true });
+        if (!updated) return res.status(404).json({ error: 'Project not found' });
+        res.json(toClientDoc(updated));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.delete('/admin/projects/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const deleted = await Project.findByIdAndDelete(req.params.id);
+        if (!deleted) return res.status(404).json({ error: 'Project not found' });
+        res.json({ message: 'Project deleted' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Inventory CRUD API
+app.post('/admin/inventory', authenticateAdmin, async (req, res) => {
+    try {
+        const item = await Inventory.create(req.body);
+        res.status(201).json(toClientDoc(item));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.put('/admin/inventory/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const updated = await Inventory.findByIdAndUpdate(req.params.id, req.body, { new: true });
+        if (!updated) return res.status(404).json({ error: 'Inventory item not found' });
+        res.json(toClientDoc(updated));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.delete('/admin/inventory/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const deleted = await Inventory.findByIdAndDelete(req.params.id);
+        if (!deleted) return res.status(404).json({ error: 'Inventory item not found' });
+        res.json({ message: 'Inventory item deleted' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Ticket CRUD API
+app.post('/admin/tickets', authenticateAdmin, async (req, res) => {
+    try {
+        const ticket = await Ticket.create(req.body);
+        res.status(201).json(toClientDoc(ticket));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.put('/admin/tickets/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const updated = await Ticket.findByIdAndUpdate(req.params.id, req.body, { new: true });
+        if (!updated) return res.status(404).json({ error: 'Ticket not found' });
+        res.json(toClientDoc(updated));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.delete('/admin/tickets/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const deleted = await Ticket.findByIdAndDelete(req.params.id);
+        if (!deleted) return res.status(404).json({ error: 'Ticket not found' });
+        res.json({ message: 'Ticket deleted' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Invoice CRUD API
+app.post('/admin/invoices', authenticateAdmin, async (req, res) => {
+    try {
+        const invoice = await Invoice.create(req.body);
+        res.status(201).json(toClientDoc(invoice));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.put('/admin/invoices/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const updated = await Invoice.findByIdAndUpdate(req.params.id, req.body, { new: true });
+        if (!updated) return res.status(404).json({ error: 'Invoice not found' });
+        res.json(toClientDoc(updated));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.delete('/admin/invoices/:id', authenticateAdmin, async (req, res) => {
+    try {
+        const deleted = await Invoice.findByIdAndDelete(req.params.id);
+        if (!deleted) return res.status(404).json({ error: 'Invoice not found' });
+        res.json({ message: 'Invoice deleted' });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -406,8 +717,15 @@ function listenWithFallback(port, endPort) {
 
 async function start() {
     try {
-        await mongoose.connect(MONGODB_URI);
-        console.log('Connected to MongoDB Atlas.');
+        if (useMemoryMongo) {
+            const { MongoMemoryServer } = require('mongodb-memory-server');
+            const mongod = await MongoMemoryServer.create();
+            await mongoose.connect(mongod.getUri(), { dbName: 'greenenergy' });
+            console.log('Connected to in-memory MongoDB (npm run start:local).');
+        } else {
+            await mongoose.connect(MONGODB_URI);
+            console.log('Connected to MongoDB.');
+        }
         await seedDefaults();
         listenWithFallback(PORT, PORT + MAX_PORT_TRIES);
     } catch (err) {

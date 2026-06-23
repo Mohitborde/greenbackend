@@ -1,0 +1,14 @@
+node_modules/
+
+# Secrets and local config
+.env
+.env.local
+.env.*.local
+
+# Uploads and local DB files
+uploads/
+*.db
+
+# OS / editor
+.DS_Store
+Thumbs.db
